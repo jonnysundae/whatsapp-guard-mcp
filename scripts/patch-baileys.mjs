@@ -109,4 +109,48 @@ if (fs.existsSync(recvFile)) {
     fs.writeFileSync(recvFile, recvSrc, 'utf8');
     console.log('✅ Patch Baileys forceIncludeKeys aplicado com sucesso.');
   }
+
+  if (recvSrc.includes('/* GUARDIAO_OFFLINE_QUEUE_FIX */')) {
+    console.log('✅ Patch Baileys offlineNodeProcessor já aplicado.');
+  } else {
+    const oldOfflineBlock = `            const promise = async () => {
+                while (nodes.length && ws.isOpen) {
+                    const { type, node } = nodes.shift();
+                    const nodeProcessor = nodeProcessorMap.get(type);
+                    if (!nodeProcessor) {
+                        onUnexpectedError(new Error(\`unknown offline node type: \${type}\`), 'processing offline node');
+                        continue;
+                    }
+                    await nodeProcessor(node);
+                }
+                isProcessing = false;
+            };`;
+    const newOfflineBlock = `            /* GUARDIAO_OFFLINE_QUEUE_FIX */
+            const promise = async () => {
+                try {
+                    while (nodes.length && ws.isOpen) {
+                        const { type, node } = nodes.shift();
+                        const nodeProcessor = nodeProcessorMap.get(type);
+                        if (!nodeProcessor) {
+                            onUnexpectedError(new Error(\`unknown offline node type: \${type}\`), 'processing offline node');
+                            continue;
+                        }
+                        try {
+                            await nodeProcessor(node);
+                        } catch (nodeErr) {
+                            onUnexpectedError(nodeErr, \`processing offline \${type}\`);
+                        }
+                    }
+                } finally {
+                    isProcessing = false;
+                }
+            };`;
+    if (!recvSrc.includes(oldOfflineBlock)) {
+      console.error('❌ Estrutura inesperada em messages-recv.js ao aplicar patch offlineNodeProcessor.');
+      process.exit(1);
+    }
+    recvSrc = recvSrc.replace(oldOfflineBlock, newOfflineBlock);
+    fs.writeFileSync(recvFile, recvSrc, 'utf8');
+    console.log('✅ Patch Baileys offlineNodeProcessor aplicado com sucesso.');
+  }
 }
