@@ -260,9 +260,12 @@ class WhatsAppGuardService {
     }
   }
 
-  scheduleAppStateSync(delayMs = 1000, { force = false } = {}) {
+  scheduleAppStateSync(delayMs = 1000, { force = false, bypassThrottle = false } = {}) {
     if (force) {
       this._pendingForceAppStateSync = true;
+    }
+    if (bypassThrottle) {
+      this._pendingBypassAppStateThrottle = true;
     }
     if (this.appStateSyncTimer) {
       clearTimeout(this.appStateSyncTimer);
@@ -270,8 +273,10 @@ class WhatsAppGuardService {
     this.appStateSyncTimer = setTimeout(() => {
       this.appStateSyncTimer = null;
       const useForce = Boolean(this._pendingForceAppStateSync);
+      const useBypass = Boolean(this._pendingBypassAppStateThrottle);
       this._pendingForceAppStateSync = false;
-      this.syncContactsAndLabelsFromAppState({ silent: true, force: useForce }).catch(() => {});
+      this._pendingBypassAppStateThrottle = false;
+      this.syncContactsAndLabelsFromAppState({ silent: true, force: useForce, bypassThrottle: useBypass }).catch(() => {});
     }, delayMs);
   }
 
@@ -401,7 +406,7 @@ class WhatsAppGuardService {
         ) {
           lastSeenAppStateKeyId = update.myAppStateKeyId;
           logInfo('whatsapp', 'Nova chave AppState recebida do celular; agendando sincronização de contatos');
-          this.scheduleAppStateSync(800, { force: true });
+          this.scheduleAppStateSync(800, { force: true, bypassThrottle: true });
         }
       });
 
@@ -723,7 +728,7 @@ class WhatsAppGuardService {
               });
             }
             if (msg?.message?.protocolMessage?.appStateSyncKeyShare) {
-              this.scheduleAppStateSync(900, { force: true });
+              this.scheduleAppStateSync(900, { force: true, bypassThrottle: true });
             }
             const histNotif = getHistoryMsg(msg?.message);
             if (
@@ -843,7 +848,7 @@ class WhatsAppGuardService {
    *
    * Contorna os dois bugs do Baileys 6.7.24 (condição de corrida do SyncState e ausência de suporte a lidContactAction).
    */
-  async syncContactsAndLabelsFromAppState({ silent = true, force = false } = {}) {
+  async syncContactsAndLabelsFromAppState({ silent = true, force = false, bypassThrottle = false } = {}) {
     if (this.connectionStatus === 'demo_mode') {
       const msg = 'Agenda de exemplo sincronizada.';
       if (!silent) {
@@ -859,7 +864,7 @@ class WhatsAppGuardService {
       };
     }
 
-    if (silent && this.lastFullAppStateSyncAt > 0) {
+    if (silent && !bypassThrottle && this.lastFullAppStateSyncAt > 0) {
       const elapsed = Date.now() - this.lastFullAppStateSyncAt;
       const minGapMs = force ? 45_000 : 15 * 60_000;
       if (elapsed < minGapMs) {
@@ -1305,30 +1310,49 @@ class WhatsAppGuardService {
     }
     this._lastKeyRequestAt = now;
     try {
-      const meJid = jidNormalizedUser(this.authState.creds.me.id);
+      const candidates = [];
+      if (this.authState.creds.me?.lid) {
+        candidates.push(jidNormalizedUser(this.authState.creds.me.lid));
+      }
+      if (this.authState.creds.me?.id) {
+        candidates.push(jidNormalizedUser(this.authState.creds.me.id));
+      }
       const keyIds = missingKeyB64List.slice(0, 50).map((b64) => ({
         keyId: Buffer.from(b64, 'base64')
       }));
-      await this.sock.relayMessage(
-        meJid,
-        {
-          protocolMessage: {
-            type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
-            appStateSyncKeyRequest: { keyIds }
-          }
-        },
-        {
-          additionalAttributes: {
-            category: 'peer',
-            push_priority: 'high_force'
-          }
+      let lastErr = null;
+      let sent = false;
+      for (const targetMe of candidates) {
+        try {
+          await this.sock.relayMessage(
+            targetMe,
+            {
+              protocolMessage: {
+                type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+                appStateSyncKeyRequest: { keyIds }
+              }
+            },
+            {
+              additionalAttributes: {
+                category: 'peer',
+                push_priority: 'high_force'
+              }
+            }
+          );
+          sent = true;
+          logInfo('appstate-sync', 'Chaves AppState ausentes solicitadas ao celular', {
+            target: targetMe,
+            count: keyIds.length,
+            keys: missingKeyB64List.slice(0, 10)
+          });
+          break;
+        } catch (e) {
+          lastErr = e;
         }
-      );
-      logInfo('appstate-sync', 'Chaves AppState ausentes solicitadas ao celular', {
-        count: keyIds.length,
-        keys: missingKeyB64List.slice(0, 10)
-      });
+      }
+      if (!sent && lastErr) throw lastErr;
     } catch (err) {
+      this._lastKeyRequestAt = 0;
       logWarn('appstate-sync', 'Falha ao solicitar chaves AppState ausentes ao celular', err?.message || '');
     }
   }
