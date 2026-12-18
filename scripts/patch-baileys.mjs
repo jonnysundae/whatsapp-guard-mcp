@@ -33,6 +33,16 @@ const processMsgFile = path.resolve(
   'Utils',
   'process-message.js'
 );
+const authStateFile = path.resolve(
+  __dirname,
+  '..',
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Utils',
+  'use-multi-file-auth-state.js'
+);
 
 if (!fs.existsSync(targetFile)) {
   console.log('ℹ️  Baileys não encontrado em node_modules; pulando patch.');
@@ -277,5 +287,34 @@ if (fs.existsSync(processMsgFile)) {
     pmSrc = pmSrc.replace(oldDel, newDel);
     fs.writeFileSync(processMsgFile, pmSrc, 'utf8');
     console.log('✅ Patch Baileys process-message null stanzaId aplicado com sucesso.');
+  }
+}
+
+if (fs.existsSync(authStateFile)) {
+  let authSrc = fs.readFileSync(authStateFile, 'utf8');
+  if (authSrc.includes('/* GUARDIAO_WIN_CASE_KEY_FIX */')) {
+    console.log('✅ Patch Baileys app-state-sync-key hex (Windows case-insensitive) já aplicado.');
+  } else {
+    const oldGet = `                        let value = await readData(\`\${type}-\${id}.json\`);`;
+    const newGet = `                        /* GUARDIAO_WIN_CASE_KEY_FIX */
+                        let value = null;
+                        if (type === 'app-state-sync-key') {
+                            const hexId = Buffer.from(id, 'base64').toString('hex');
+                            value = await readData(\`\${type}-hex-\${hexId}.json\`);
+                            if (!value) value = await readData(\`\${type}-\${id}.json\`);
+                        } else {
+                            value = await readData(\`\${type}-\${id}.json\`);
+                        }`;
+    const oldSet = `                            const file = \`\${category}-\${id}.json\`;`;
+    const newSet = `                            const file = category === 'app-state-sync-key'
+                                ? \`\${category}-hex-\${Buffer.from(id, 'base64').toString('hex')}.json\`
+                                : \`\${category}-\${id}.json\`;`;
+    if (!authSrc.includes(oldGet) || !authSrc.includes(oldSet)) {
+      console.error('❌ Estrutura inesperada em use-multi-file-auth-state.js ao aplicar patch hex.');
+      process.exit(1);
+    }
+    authSrc = authSrc.replace(oldGet, newGet).replace(oldSet, newSet);
+    fs.writeFileSync(authStateFile, authSrc, 'utf8');
+    console.log('✅ Patch Baileys app-state-sync-key hex (Windows case-insensitive) aplicado com sucesso.');
   }
 }

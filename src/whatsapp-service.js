@@ -911,13 +911,24 @@ class WhatsAppGuardService {
       await this.fetchInitialGroups({ force: !silent });
 
       const keyCache = new Map();
+      const missingKeyIds = new Set();
+      let skippedMissingKeyRecords = 0;
       const getDerivedKey = async (keyIdBytes) => {
         const base64Key = Buffer.from(keyIdBytes).toString('base64');
-        if (keyCache.has(base64Key)) return keyCache.get(base64Key);
+        if (keyCache.has(base64Key)) {
+          const cached = keyCache.get(base64Key);
+          if (!cached) {
+            missingKeyIds.add(base64Key);
+            skippedMissingKeyRecords += 1;
+          }
+          return cached;
+        }
         const fetched = await authState.keys.get('app-state-sync-key', [base64Key]);
         const keyObj = fetched?.[base64Key];
         if (!keyObj?.keyData) {
           keyCache.set(base64Key, null);
+          missingKeyIds.add(base64Key);
+          skippedMissingKeyRecords += 1;
           return null;
         }
         const expanded = await hkdf(keyObj.keyData, 160, { info: 'WhatsApp Mutation Keys' });
@@ -936,7 +947,15 @@ class WhatsAppGuardService {
           : Buffer.from(record.value.blob);
         if (blob.length <= 32) return null;
         const encContent = blob.subarray(0, blob.length - 32);
-        const decrypted = aesDecrypt(encContent, keys.valueEncryptionKey);
+        let decrypted;
+        try {
+          decrypted = aesDecrypt(encContent, keys.valueEncryptionKey);
+        } catch {
+          // Pode ocorrer em chaves legadas colididas por case-insensitive no Windows (ex: AAAAAJdA vs AAAAAJda)
+          missingKeyIds.add(keys.base64Key);
+          skippedMissingKeyRecords += 1;
+          return null;
+        }
         const syncAction = proto.SyncActionData.decode(decrypted);
         const indexStr = Buffer.from(syncAction.index).toString('utf8');
         const indexArr = JSON.parse(indexStr);
@@ -1205,7 +1224,7 @@ class WhatsAppGuardService {
           }
         }
 
-        if (regularHasRecords) {
+        if (regularHasRecords && missingKeyIds.size === 0) {
           replaceAllChatLabelsFromSync(chatLabelsMap);
           saveWhatsAppLabelsCatalog(this.labelNamesById);
         } else if (chatLabelsMap.size > 0) {
@@ -1229,8 +1248,15 @@ class WhatsAppGuardService {
         labelsSynced: labelDefs.size,
         labeledChatsCount,
         authorizedTotal,
+        missingKeysCount: missingKeyIds.size,
+        missingKeys: Array.from(missingKeyIds).slice(0, 10),
+        skippedMissingKeyRecords,
         sqliteTxMs: Date.now() - dbStart
       });
+
+      if (missingKeyIds.size > 0) {
+        this._requestMissingAppStateKeys(Array.from(missingKeyIds)).catch(() => {});
+      }
 
       const doneMsg =
         contactsSynced > 0 || labelDefs.size > 0
@@ -1266,6 +1292,44 @@ class WhatsAppGuardService {
       return { ok: false, message: errMsg };
     } finally {
       this.isSyncingAppState = false;
+    }
+  }
+
+  async _requestMissingAppStateKeys(missingKeyB64List) {
+    if (!this.sock || !this.authState?.creds?.me?.id || !Array.isArray(missingKeyB64List) || missingKeyB64List.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    if (this._lastKeyRequestAt && now - this._lastKeyRequestAt < 90_000) {
+      return;
+    }
+    this._lastKeyRequestAt = now;
+    try {
+      const meJid = jidNormalizedUser(this.authState.creds.me.id);
+      const keyIds = missingKeyB64List.slice(0, 50).map((b64) => ({
+        keyId: Buffer.from(b64, 'base64')
+      }));
+      await this.sock.relayMessage(
+        meJid,
+        {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+            appStateSyncKeyRequest: { keyIds }
+          }
+        },
+        {
+          additionalAttributes: {
+            category: 'peer',
+            push_priority: 'high_force'
+          }
+        }
+      );
+      logInfo('appstate-sync', 'Chaves AppState ausentes solicitadas ao celular', {
+        count: keyIds.length,
+        keys: missingKeyB64List.slice(0, 10)
+      });
+    } catch (err) {
+      logWarn('appstate-sync', 'Falha ao solicitar chaves AppState ausentes ao celular', err?.message || '');
     }
   }
 
@@ -1776,7 +1840,12 @@ class WhatsAppGuardService {
     try {
       if (fs.existsSync(AUTH_DIR)) {
         for (const file of fs.readdirSync(AUTH_DIR)) {
-          if (file.startsWith('app-state-sync-key-') && file.endsWith('.json')) {
+          if (file.startsWith('app-state-sync-key-hex-') && file.endsWith('.json')) {
+            const hexId = file.slice('app-state-sync-key-hex-'.length, -5);
+            if (hexId) {
+              found.add(Buffer.from(hexId, 'hex').toString('base64'));
+            }
+          } else if (file.startsWith('app-state-sync-key-') && file.endsWith('.json')) {
             const safeId = file.slice('app-state-sync-key-'.length, -5);
             // Reverte o fixFileName do useMultiFileAuthState ('/' -> '__')
             const realBase64Id = safeId.replace(/__/g, '/');
