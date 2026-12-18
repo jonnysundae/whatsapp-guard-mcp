@@ -22,6 +22,17 @@ const baileySocketDir = path.resolve(
 );
 const targetFile = path.join(baileySocketDir, 'messages-send.js');
 const recvFile = path.join(baileySocketDir, 'messages-recv.js');
+const socketFile = path.join(baileySocketDir, 'socket.js');
+const processMsgFile = path.resolve(
+  __dirname,
+  '..',
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Utils',
+  'process-message.js'
+);
 
 if (!fs.existsSync(targetFile)) {
   console.log('ℹ️  Baileys não encontrado em node_modules; pulando patch.');
@@ -152,5 +163,119 @@ if (fs.existsSync(recvFile)) {
     recvSrc = recvSrc.replace(oldOfflineBlock, newOfflineBlock);
     fs.writeFileSync(recvFile, recvSrc, 'utf8');
     console.log('✅ Patch Baileys offlineNodeProcessor aplicado com sucesso.');
+  }
+}
+
+if (fs.existsSync(socketFile)) {
+  let sockSrc = fs.readFileSync(socketFile, 'utf8');
+  if (sockSrc.includes('/* GUARDIAO_OFFLINE_BATCH_FIX */')) {
+    console.log('✅ Patch Baileys offline_batch + buffer timeout já aplicado.');
+  } else {
+    const oldOfflinePreview = `    ws.on('CB:ib,,offline_preview', (node) => {
+        logger.info('offline preview received', JSON.stringify(node));
+        sendNode({
+            tag: 'ib',
+            attrs: {},
+            content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+        });
+    });`;
+    const newOfflinePreview = `    /* GUARDIAO_OFFLINE_BATCH_FIX */
+    let offlineBufferGuardTimer;
+    ws.on('CB:ib,,offline_preview', (node) => {
+        logger.info('offline preview received', JSON.stringify(node));
+        const preview = getBinaryNodeChild(node, 'offline_preview');
+        const attrs = preview?.attrs || {};
+        const total =
+            (+(attrs.message || 0)) +
+            (+(attrs.receipt || 0)) +
+            (+(attrs.notification || 0)) +
+            (+(attrs.call || 0)) +
+            (+(attrs.app_data_changes || 0));
+        const batchCount = String(Math.min(Math.max(total + 50, 500), 2500));
+        sendNode({
+            tag: 'ib',
+            attrs: {},
+            content: [{ tag: 'offline_batch', attrs: { count: batchCount } }]
+        });
+    });`;
+
+    const oldBufferFlush = `    process.nextTick(() => {
+        if (creds.me?.id) {
+            // start buffering important events
+            // if we're logged in
+            ev.buffer();
+            didStartBuffer = true;
+        }
+        ev.emit('connection.update', { connection: 'connecting', receivedPendingNotifications: false, qr: undefined });
+    });
+    // called when all offline notifs are handled
+    ws.on('CB:ib,,offline', (node) => {
+        const child = getBinaryNodeChild(node, 'offline');
+        const offlineNotifs = +(child?.attrs.count || 0);
+        logger.info(\`handled \${offlineNotifs} offline messages/notifications\`);
+        if (didStartBuffer) {
+            ev.flush();
+            logger.trace('flushed events for initial buffer');
+        }
+        ev.emit('connection.update', { receivedPendingNotifications: true });
+    });`;
+
+    const newBufferFlush = `    process.nextTick(() => {
+        if (creds.me?.id) {
+            // start buffering important events
+            // if we're logged in
+            ev.buffer();
+            didStartBuffer = true;
+            offlineBufferGuardTimer = setTimeout(() => {
+                if (didStartBuffer) {
+                    didStartBuffer = false;
+                    logger.warn('Timeout aguardando CB:ib,,offline; liberando buffer de eventos');
+                    ev.flush();
+                }
+            }, 12000);
+        }
+        ev.emit('connection.update', { connection: 'connecting', receivedPendingNotifications: false, qr: undefined });
+    });
+    // called when all offline notifs are handled
+    ws.on('CB:ib,,offline', (node) => {
+        if (offlineBufferGuardTimer) {
+            clearTimeout(offlineBufferGuardTimer);
+            offlineBufferGuardTimer = undefined;
+        }
+        const child = getBinaryNodeChild(node, 'offline');
+        const offlineNotifs = +(child?.attrs.count || 0);
+        logger.info(\`handled \${offlineNotifs} offline messages/notifications\`);
+        if (didStartBuffer) {
+            didStartBuffer = false;
+            ev.flush();
+            logger.trace('flushed events for initial buffer');
+        }
+        ev.emit('connection.update', { receivedPendingNotifications: true });
+    });`;
+
+    if (!sockSrc.includes(oldOfflinePreview) || !sockSrc.includes(oldBufferFlush)) {
+      console.error('❌ Estrutura inesperada em socket.js ao aplicar patch offline_batch.');
+      process.exit(1);
+    }
+    sockSrc = sockSrc.replace(oldOfflinePreview, newOfflinePreview).replace(oldBufferFlush, newBufferFlush);
+    fs.writeFileSync(socketFile, sockSrc, 'utf8');
+    console.log('✅ Patch Baileys offline_batch + buffer timeout aplicado com sucesso.');
+  }
+}
+
+if (fs.existsSync(processMsgFile)) {
+  let pmSrc = fs.readFileSync(processMsgFile, 'utf8');
+  if (pmSrc.includes('/* GUARDIAO_PDO_NULL_FIX */')) {
+    console.log('✅ Patch Baileys process-message null stanzaId já aplicado.');
+  } else {
+    const oldDel = `placeholderResendCache?.del(response.stanzaId);`;
+    const newDel = `/* GUARDIAO_PDO_NULL_FIX */ if (response.stanzaId) placeholderResendCache?.del(response.stanzaId);`;
+    if (!pmSrc.includes(oldDel)) {
+      console.error('❌ Estrutura inesperada em process-message.js ao aplicar patch PDO null.');
+      process.exit(1);
+    }
+    pmSrc = pmSrc.replace(oldDel, newDel);
+    fs.writeFileSync(processMsgFile, pmSrc, 'utf8');
+    console.log('✅ Patch Baileys process-message null stanzaId aplicado com sucesso.');
   }
 }

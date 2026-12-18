@@ -69,7 +69,7 @@ const AUTH_DIR = path.join(DATA_DIR, 'wa_auth');
 
 function createBaileysLogger(bindings = {}) {
   const shouldLogDetail = (msg) =>
-    /retry|session|decrypt|bad mac|cipher|prekey|not available|sending message again/i.test(String(msg || ''));
+    /retry|session|decrypt|bad mac|cipher|prekey|not available|sending message again|offline/i.test(String(msg || ''));
   const serializeSafe = (val) => {
     if (val instanceof Error) {
       return { name: val.name, message: val.message, stack: val.stack?.split('\n').slice(0, 4).join(' | ') };
