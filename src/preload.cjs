@@ -14,5 +14,6 @@ contextBridge.exposeInMainWorld('guardiaoUpdater', {
 
 contextBridge.exposeInMainWorld('guardiaoSystem', {
   getAutoStart: () => ipcRenderer.invoke('system:get-autostart'),
-  setAutoStart: (enabled) => ipcRenderer.invoke('system:set-autostart', Boolean(enabled))
+  setAutoStart: (enabled) => ipcRenderer.invoke('system:set-autostart', Boolean(enabled)),
+  syncTray: () => ipcRenderer.invoke('system:sync-tray')
 });

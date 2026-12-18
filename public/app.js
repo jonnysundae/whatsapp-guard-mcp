@@ -96,6 +96,15 @@ function renderSidebarAndConnection() {
     masterSub.textContent = 'Pausado';
   }
 
+  // Texto discreto no topo refletindo se o app permanece na bandeja
+  const topNote = document.getElementById('topPrivacyNote');
+  if (topNote) {
+    topNote.textContent =
+      settings.closeToTray !== false
+        ? 'Ativo enquanto aberto ou na bandeja do sistema'
+        : 'Ativo enquanto aberto (fechar no [X] encerra tudo)';
+  }
+
   // Badge de envios e contatos pendentes
   const badge = document.getElementById('navPendingBadge');
   const totalPending = outboxStats?.totalPendingApprovals ?? outboxStats?.pendingApproval ?? 0;
@@ -765,6 +774,10 @@ function renderConnectionsScreen() {
     chkSaveContacts.checked = s.requireApprovalForContactsSave !== false;
   }
   document.getElementById('chkSimulateTyping').checked = Boolean(s.simulateTyping);
+  const chkCloseToTray = document.getElementById('chkCloseToTray');
+  if (chkCloseToTray) {
+    chkCloseToTray.checked = s.closeToTray !== false;
+  }
 
   // Últimos acessos
   const auditEl = document.getElementById('cleanAuditList');
@@ -957,6 +970,7 @@ async function openExternalUrl(url) {
 async function toggleMasterAI(enabled) {
   await api('/api/settings', 'POST', { aiEnabled: enabled });
   await refreshState();
+  window.guardiaoSystem?.syncTray?.().catch?.(() => {});
 }
 
 async function connectWhatsApp(forceFresh = true) {
@@ -1097,14 +1111,17 @@ async function installInAllClients() {
 async function saveAntiBanSettings() {
   const sim = document.getElementById('chkSimulateTyping').checked;
   const chkSaveContacts = document.getElementById('chkApproveContactSaves');
+  const chkCloseToTray = document.getElementById('chkCloseToTray');
   await api('/api/settings', 'POST', {
     requireApprovalForContacts: document.getElementById('chkApproveContacts').checked,
     requireApprovalForGroups: document.getElementById('chkApproveGroups').checked,
     requireApprovalForContactsSave: chkSaveContacts ? chkSaveContacts.checked : true,
     simulateTyping: sim,
-    blockDuplicateMessages: sim
+    blockDuplicateMessages: sim,
+    closeToTray: chkCloseToTray ? chkCloseToTray.checked : true
   });
   await refreshState();
+  window.guardiaoSystem?.syncTray?.().catch?.(() => {});
 }
 
 function getInitials(name) {

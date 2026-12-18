@@ -132,6 +132,7 @@ const DEFAULT_SETTINGS = {
   maxDelaySeconds: 45,
   simulateTyping: true,
   blockDuplicateMessages: true,
+  closeToTray: true,
   mcpHttpToken: '',
   webTunnelEnabled: false,
   customTunnelToken: ''

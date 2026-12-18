@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } from 'electron';
 import updaterPkg from 'electron-updater';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
@@ -13,8 +13,10 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.WHATSAPP_GUARD_PORT || 3847);
 
 let mainWindow = null;
+let tray = null;
 let serverChild = null;
 let isQuitting = false;
+let cachedSettings = { aiEnabled: true, closeToTray: true };
 
 function startBackendWorker() {
   const serverScript = path.join(__dirname, 'main-server.js');
@@ -93,23 +95,26 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showOrCreateWindow();
   });
 
   app.whenReady().then(async () => {
     startBackendWorker();
     await waitForBackendReady(6000);
-    createWindow();
+    createTray();
+    await syncTrayFromBackend();
     setupSystemHandlers();
     setupAutoUpdater();
+    if (!IS_AUTOSTART_LAUNCH) {
+      createWindow();
+    } else {
+      logInfo('electron-ui', 'Iniciado via --autostart diretamente na bandeja do sistema (sem abrir Chromium)');
+    }
   });
 }
 
 // ---------------------------------------------------------------------------
-// INICIALIZAÇÃO AUTOMÁTICA COM O WINDOWS / SISTEMA (minimizado na barra de tarefas)
+// INICIALIZAÇÃO AUTOMÁTICA COM O WINDOWS / SISTEMA + BANDEJA (SYSTEM TRAY)
 // ---------------------------------------------------------------------------
 const AUTOSTART_ARGS = ['--autostart'];
 const IS_AUTOSTART_LAUNCH = process.argv.includes('--autostart');
@@ -127,6 +132,133 @@ function getAutoStartState() {
   } catch {
     return { supported: false, enabled: false };
   }
+}
+
+function postBackendJson(pathname, payload) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify(payload || {});
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body)
+        }
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => (raw += c));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(raw));
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.setTimeout(3000, () => req.destroy());
+    req.write(body);
+    req.end();
+  });
+}
+
+function destroyTray() {
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignora
+    }
+    tray = null;
+  }
+}
+
+function quitApplication() {
+  if (isQuitting) return;
+  isQuitting = true;
+  destroyTray();
+  stopBackendWorker();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+  }
+  app.quit();
+}
+
+async function toggleAiFromTray() {
+  const nextVal = !cachedSettings.aiEnabled;
+  const res = await postBackendJson('/api/settings', { aiEnabled: nextVal });
+  if (res?.settings) {
+    cachedSettings.aiEnabled = Boolean(res.settings.aiEnabled);
+    cachedSettings.closeToTray = res.settings.closeToTray !== false;
+  } else {
+    cachedSettings.aiEnabled = nextVal;
+  }
+  rebuildTrayMenu();
+}
+
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const aiActive = cachedSettings.aiEnabled !== false;
+  tray.setToolTip(
+    aiActive
+      ? 'Guardião WhatsApp — Acesso da IA ativo'
+      : 'Guardião WhatsApp — Acesso da IA pausado'
+  );
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Abrir Guardião',
+      click: () => showOrCreateWindow()
+    },
+    {
+      label: aiActive ? 'Pausar acesso da IA' : 'Retomar acesso da IA',
+      click: () => {
+        toggleAiFromTray().catch(() => {});
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Sair e encerrar',
+      click: () => quitApplication()
+    }
+  ]);
+  tray.setContextMenu(menu);
+}
+
+async function syncTrayFromBackend() {
+  const state = await fetchBackendState();
+  if (state?.settings) {
+    cachedSettings = {
+      aiEnabled: state.settings.aiEnabled !== false,
+      closeToTray: state.settings.closeToTray !== false
+    };
+  }
+  rebuildTrayMenu();
+}
+
+function createTray() {
+  if (tray) return;
+  const iconPath = path.join(__dirname, '..', 'public', 'icon.png');
+  const trayIcon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  tray = new Tray(trayIcon);
+  tray.on('click', () => showOrCreateWindow());
+  tray.on('double-click', () => showOrCreateWindow());
+  rebuildTrayMenu();
+}
+
+function showOrCreateWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+  createWindow();
 }
 
 function setupSystemHandlers() {
@@ -149,6 +281,10 @@ function setupSystemHandlers() {
       logError('electron-ui', 'Falha ao configurar inicialização automática', err);
       return getAutoStartState();
     }
+  });
+  ipcMain.handle('system:sync-tray', async () => {
+    await syncTrayFromBackend();
+    return cachedSettings;
   });
 }
 
@@ -203,6 +339,7 @@ async function installDownloadedUpdate() {
   setUpdaterState({ status: 'installing' });
   await waitUntilNotSending();
   isQuitting = true;
+  destroyTray();
   stopBackendWorker();
   // Aguarda o motor liberar os arquivos antes de o instalador substituir o programa
   await new Promise((r) => setTimeout(r, 1500));
@@ -260,6 +397,13 @@ function setupAutoUpdater() {
 }
 
 function createWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+
   const iconPath = path.join(__dirname, '..', 'public', 'icon.png');
 
   mainWindow = new BrowserWindow({
@@ -267,7 +411,7 @@ function createWindow() {
     height: 670,
     minWidth: 840,
     minHeight: 580,
-    show: !IS_AUTOSTART_LAUNCH,
+    show: true,
     title: 'Guardião WhatsApp',
     icon: iconPath,
     autoHideMenuBar: true,
@@ -287,16 +431,30 @@ function createWindow() {
   });
 
   mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
-  if (IS_AUTOSTART_LAUNCH) {
-    mainWindow.once('ready-to-show', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.minimize();
-        mainWindow.showInactive();
-      }
-    });
-  }
   mainWindow.webContents.on('did-finish-load', () => {
     mainWindow?.webContents.send('updater:state', updaterState);
+  });
+
+  // Ao minimizar, destrói a BrowserWindow para liberar a RAM do Chromium enquanto o motor Node continua na bandeja
+  mainWindow.on('minimize', (event) => {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy();
+    }
+  });
+
+  // No botão [X]: se closeToTray estiver ativo (padrão), destrói a janela e mantém na bandeja; senão encerra tudo
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && cachedSettings.closeToTray !== false) {
+      event.preventDefault();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy();
+      }
+      return;
+    }
+    if (!isQuitting) {
+      quitApplication();
+    }
   });
 
   mainWindow.on('closed', () => {
@@ -307,12 +465,16 @@ function createWindow() {
 app.on('before-quit', () => {
   if (!isQuitting) {
     isQuitting = true;
+    destroyTray();
     stopBackendWorker();
   }
 });
 
-// Fechou a janela = encerra o servidor local e desconecta da sessão na hora
+// Mantém o processo vivo na bandeja quando a janela é destruída; só encerra quando isQuitting === true
 app.on('window-all-closed', () => {
-  stopBackendWorker();
-  app.quit();
+  if (isQuitting) {
+    destroyTray();
+    stopBackendWorker();
+    app.quit();
+  }
 });

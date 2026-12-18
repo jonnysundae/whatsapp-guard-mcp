@@ -17,7 +17,7 @@
       <span>Guardião WhatsApp</span>
     </div>
     <div class="titlebar-status" id="topPrivacyNote">
-      Ativo apenas enquanto esta janela estiver aberta
+      Ativo enquanto aberto ou na bandeja do sistema
     </div>
   </div>
 
@@ -402,10 +402,21 @@
             </label>
           </div>
 
+          <div class="setting-row">
+            <div>
+              <strong>Ao fechar no [X], manter na bandeja do sistema (economiza RAM)</strong>
+              <span>Quando ligado, fechar ou minimizar libera a memória da janela e mantém o Guardião ativo perto do relógio</span>
+            </div>
+            <label class="ios-switch">
+              <input type="checkbox" id="chkCloseToTray" checked onchange="saveAntiBanSettings()" />
+              <span class="ios-slider"></span>
+            </label>
+          </div>
+
           <div class="setting-row" id="autoStartSettingRow">
             <div>
-              <strong>Iniciar automaticamente com o Windows (minimizado)</strong>
-              <span id="autoStartSettingDesc">Abre o Guardião minimizado na barra de tarefas ao ligar o computador para manter suas mensagens sincronizadas</span>
+              <strong>Iniciar automaticamente com o Windows (na bandeja)</strong>
+              <span id="autoStartSettingDesc">Abre o Guardião direto na bandeja do Windows ao ligar o computador, sem abrir a janela (menor consumo de RAM)</span>
             </div>
             <label class="ios-switch">
               <input type="checkbox" id="chkAutoStart" onchange="toggleAutoStart(this.checked)" />
