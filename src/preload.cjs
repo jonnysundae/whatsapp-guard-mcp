@@ -11,3 +11,8 @@ contextBridge.exposeInMainWorld('guardiaoUpdater', {
   installNow: () => ipcRenderer.invoke('updater:install-now'),
   checkNow: () => ipcRenderer.invoke('updater:check-now')
 });
+
+contextBridge.exposeInMainWorld('guardiaoSystem', {
+  getAutoStart: () => ipcRenderer.invoke('system:get-autostart'),
+  setAutoStart: (enabled) => ipcRenderer.invoke('system:set-autostart', Boolean(enabled))
+});

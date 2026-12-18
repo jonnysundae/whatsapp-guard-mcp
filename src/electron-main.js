@@ -103,7 +103,52 @@ if (!gotLock) {
     startBackendWorker();
     await waitForBackendReady(6000);
     createWindow();
+    setupSystemHandlers();
     setupAutoUpdater();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// INICIALIZAÇÃO AUTOMÁTICA COM O WINDOWS / SISTEMA (minimizado na barra de tarefas)
+// ---------------------------------------------------------------------------
+const AUTOSTART_ARGS = ['--autostart'];
+const IS_AUTOSTART_LAUNCH = process.argv.includes('--autostart');
+
+function getAutoStartState() {
+  if (!app.isPackaged) {
+    return { supported: false, enabled: false };
+  }
+  try {
+    const info = app.getLoginItemSettings({
+      path: process.execPath,
+      args: AUTOSTART_ARGS
+    });
+    return { supported: true, enabled: Boolean(info?.openAtLogin) };
+  } catch {
+    return { supported: false, enabled: false };
+  }
+}
+
+function setupSystemHandlers() {
+  ipcMain.handle('system:get-autostart', () => getAutoStartState());
+  ipcMain.handle('system:set-autostart', (_event, enabled) => {
+    if (!app.isPackaged) {
+      return { supported: false, enabled: false };
+    }
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(enabled),
+        path: process.execPath,
+        args: AUTOSTART_ARGS
+      });
+      logInfo('electron-ui', 'Preferência de inicialização com o sistema atualizada', {
+        openAtLogin: Boolean(enabled)
+      });
+      return getAutoStartState();
+    } catch (err) {
+      logError('electron-ui', 'Falha ao configurar inicialização automática', err);
+      return getAutoStartState();
+    }
   });
 }
 
@@ -222,6 +267,7 @@ function createWindow() {
     height: 670,
     minWidth: 840,
     minHeight: 580,
+    show: !IS_AUTOSTART_LAUNCH,
     title: 'Guardião WhatsApp',
     icon: iconPath,
     autoHideMenuBar: true,
@@ -241,6 +287,14 @@ function createWindow() {
   });
 
   mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+  if (IS_AUTOSTART_LAUNCH) {
+    mainWindow.once('ready-to-show', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.minimize();
+        mainWindow.showInactive();
+      }
+    });
+  }
   mainWindow.webContents.on('did-finish-load', () => {
     mainWindow?.webContents.send('updater:state', updaterState);
   });

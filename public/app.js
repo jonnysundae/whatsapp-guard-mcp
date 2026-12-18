@@ -1226,5 +1226,41 @@ if (window.guardiaoUpdater?.onState) {
   window.guardiaoUpdater.onState(renderUpdaterUI);
 }
 
+// ---------------------------------------------------------------------------
+// Inicialização automática com o Windows (ponte segura via preload.cjs)
+// ---------------------------------------------------------------------------
+async function loadAutoStartState() {
+  const chk = document.getElementById('chkAutoStart');
+  const desc = document.getElementById('autoStartSettingDesc');
+  if (!chk) return;
+  if (!window.guardiaoSystem?.getAutoStart) {
+    chk.disabled = true;
+    return;
+  }
+  try {
+    const res = await window.guardiaoSystem.getAutoStart();
+    chk.checked = Boolean(res?.enabled);
+    chk.disabled = !res?.supported;
+    if (!res?.supported && desc) {
+      desc.textContent = 'Disponível no aplicativo instalado (modo desenvolvimento não registra no Windows).';
+    }
+  } catch {
+    // ignora
+  }
+}
+
+async function toggleAutoStart(enabled) {
+  const chk = document.getElementById('chkAutoStart');
+  if (!window.guardiaoSystem?.setAutoStart) return;
+  try {
+    const res = await window.guardiaoSystem.setAutoStart(Boolean(enabled));
+    if (chk) chk.checked = Boolean(res?.enabled);
+  } catch {
+    if (chk) chk.checked = !enabled;
+  }
+}
+
+loadAutoStartState();
+
 refreshState();
 setInterval(refreshState, 1500);
