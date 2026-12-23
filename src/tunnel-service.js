@@ -248,6 +248,7 @@ class TunnelService {
       const proc = spawn(
         sshBin,
         [
+          '-T',
           '-o',
           'StrictHostKeyChecking=no',
           '-o',
@@ -266,7 +267,7 @@ class TunnelService {
         ],
         {
           windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe']
+          stdio: ['pipe', 'pipe', 'pipe']
         }
       );
 
