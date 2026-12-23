@@ -28,7 +28,7 @@ jobs:
         run: node scripts/patch-baileys.mjs
 
       - name: Build Windows x64 NSIS installer
-        run: npm run build
+        run: npx electron-builder --win --publish never
 
       - name: Publish GitHub Release assets
         shell: pwsh
