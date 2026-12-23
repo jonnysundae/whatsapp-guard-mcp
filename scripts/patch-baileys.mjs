@@ -110,6 +110,199 @@ if (src.includes('/* GUARDIAO_LID_RETRY_FIX */')) {
   console.log('✅ Patch Baileys @lid retry aplicado com sucesso.');
 }
 
+if (src.includes('/* GUARDIAO_ASSERT_SESSIONS_FIX */')) {
+  console.log('✅ Patch Baileys assertSessions + own-device @lid já aplicado.');
+} else {
+  const oldOwnTargetServer = `                    const targetServer = devServer || (isLid ? 'lid' : 's.whatsapp.net');`;
+  const newOwnTargetServer = `                    /* GUARDIAO_ASSERT_SESSIONS_FIX */
+                    const targetServer = devServer || (isMe && meLidUser ? 'lid' : (isLid ? 'lid' : 's.whatsapp.net'));`;
+
+  const oldAssertSessions = `        if (jidsRequiringFetch.length) {
+            logger.debug({ jidsRequiringFetch }, 'fetching sessions');
+            const result = await query({
+                tag: 'iq',
+                attrs: {
+                    xmlns: 'encrypt',
+                    type: 'get',
+                    to: S_WHATSAPP_NET
+                },
+                content: [
+                    {
+                        tag: 'key',
+                        attrs: {},
+                        content: jidsRequiringFetch.map(jid => ({
+                            tag: 'user',
+                            attrs: { jid }
+                        }))
+                    }
+                ]
+            });
+            await parseAndInjectE2ESessions(result, signalRepository);
+            didFetchNewSession = true;
+        }`;
+
+  const newAssertSessions = `        if (jidsRequiringFetch.length) {
+            logger.debug({ jidsRequiringFetch }, 'fetching sessions');
+            const fetchBatch = async (batchJids) => {
+                const result = await query({
+                    tag: 'iq',
+                    attrs: {
+                        xmlns: 'encrypt',
+                        type: 'get',
+                        to: S_WHATSAPP_NET
+                    },
+                    content: [
+                        {
+                            tag: 'key',
+                            attrs: {},
+                            content: batchJids.map(jid => ({
+                                tag: 'user',
+                                attrs: { jid }
+                            }))
+                        }
+                    ]
+                });
+                await parseAndInjectE2ESessions(result, signalRepository);
+            };
+            try {
+                await fetchBatch(jidsRequiringFetch);
+                didFetchNewSession = true;
+            } catch (batchErr) {
+                logger.warn({
+                    jidsRequiringFetch,
+                    err: batchErr?.message || String(batchErr),
+                    data: batchErr?.data,
+                    output: batchErr?.output?.payload
+                }, 'assertSessions batch failed; retrying per-jid');
+                let fetchedAny = false;
+                let lastErr = batchErr;
+                const meUserLocal = authState.creds?.me?.id ? jidDecode(authState.creds.me.id)?.user : undefined;
+                const meLidLocal = authState.creds?.me?.lid ? jidDecode(authState.creds.me.lid)?.user : undefined;
+                for (const singleJid of jidsRequiringFetch) {
+                    try {
+                        await fetchBatch([singleJid]);
+                        fetchedAny = true;
+                    } catch (singleErr) {
+                        const dec = jidDecode(singleJid);
+                        const isOwnPn = Boolean(meUserLocal && meLidLocal && dec?.user === meUserLocal && dec?.server === 's.whatsapp.net');
+                        if (isOwnPn) {
+                            const lidAlt = jidEncode(meLidLocal, 'lid', dec.device);
+                            try {
+                                await fetchBatch([lidAlt]);
+                                fetchedAny = true;
+                                logger.info({ from: singleJid, to: lidAlt }, 'assertSessions recovered own device via @lid');
+                                continue;
+                            } catch (lidErr) {
+                                logger.warn({ jid: lidAlt, err: lidErr?.message || String(lidErr) }, 'assertSessions @lid fallback failed');
+                            }
+                        }
+                        lastErr = singleErr;
+                        logger.warn({
+                            jid: singleJid,
+                            err: singleErr?.message || String(singleErr),
+                            data: singleErr?.data
+                        }, 'assertSessions failed for single jid');
+                    }
+                }
+                if (fetchedAny) {
+                    didFetchNewSession = true;
+                } else if (jidsRequiringFetch.length === 1) {
+                    throw lastErr;
+                }
+            }
+        }`;
+
+  const oldCreateNodes = `        const nodes = await Promise.all(patched.map(async (patchedMessageWithJid) => {
+            const { recipientJid: jid, ...patchedMessage } = patchedMessageWithJid;
+            if (!jid) {
+                return {};
+            }
+            const bytes = encodeWAMessage(patchedMessage);
+            const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: bytes });
+            if (type === 'pkmsg') {
+                shouldIncludeDeviceIdentity = true;
+            }
+            const node = {
+                tag: 'to',
+                attrs: { jid },
+                content: [
+                    {
+                        tag: 'enc',
+                        attrs: {
+                            v: '2',
+                            type,
+                            ...(extraAttrs || {})
+                        },
+                        content: ciphertext
+                    }
+                ]
+            };
+            return node;
+        }));
+        return { nodes, shouldIncludeDeviceIdentity };`;
+
+  const newCreateNodes = `        const rawNodes = await Promise.all(patched.map(async (patchedMessageWithJid) => {
+            const { recipientJid: jid, ...patchedMessage } = patchedMessageWithJid;
+            if (!jid) {
+                return null;
+            }
+            try {
+                const bytes = encodeWAMessage(patchedMessage);
+                const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: bytes });
+                if (type === 'pkmsg') {
+                    shouldIncludeDeviceIdentity = true;
+                }
+                const node = {
+                    tag: 'to',
+                    attrs: { jid },
+                    content: [
+                        {
+                            tag: 'enc',
+                            attrs: {
+                                v: '2',
+                                type,
+                                ...(extraAttrs || {})
+                            },
+                            content: ciphertext
+                        }
+                    ]
+                };
+                return node;
+            } catch (encErr) {
+                logger.warn({ jid, err: encErr?.message || String(encErr) }, 'skipping participant without valid Signal session');
+                return null;
+            }
+        }));
+        const nodes = rawNodes.filter(Boolean);
+        return { nodes, shouldIncludeDeviceIdentity };`;
+
+  const oldOtherCheck = `                participants.push(...meNodes);
+                participants.push(...otherNodes);`;
+  const newOtherCheck = `                if (otherJids.length > 0 && otherNodes.length === 0) {
+                    throw new Boom('Não foi possível criptografar a mensagem para nenhum dispositivo do destinatário.');
+                }
+                participants.push(...meNodes);
+                participants.push(...otherNodes);`;
+
+  if (
+    !src.includes(oldOwnTargetServer) ||
+    !src.includes(oldAssertSessions) ||
+    !src.includes(oldCreateNodes) ||
+    !src.includes(oldOtherCheck)
+  ) {
+    console.error('❌ Estrutura inesperada em messages-send.js ao aplicar patch assertSessions.');
+    process.exit(1);
+  }
+
+  src = src
+    .replace(oldOwnTargetServer, newOwnTargetServer)
+    .replace(oldAssertSessions, newAssertSessions)
+    .replace(oldCreateNodes, newCreateNodes)
+    .replace(oldOtherCheck, newOtherCheck);
+  fs.writeFileSync(targetFile, src, 'utf8');
+  console.log('✅ Patch Baileys assertSessions + own-device @lid aplicado com sucesso.');
+}
+
 if (fs.existsSync(recvFile)) {
   let recvSrc = fs.readFileSync(recvFile, 'utf8');
   if (recvSrc.includes('/* GUARDIAO_RETRY_KEYS_FIX */')) {

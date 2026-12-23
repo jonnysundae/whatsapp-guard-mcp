@@ -2791,6 +2791,15 @@ class WhatsAppGuardService {
           }
           var sentMessageId = sentMsg?.key?.id || null;
         } catch (sendErr) {
+          logError('whatsapp', 'Falha ao enviar mensagem da fila', {
+            queueId: nextItem.id,
+            jid: nextItem.jid,
+            chatName: nextItem.chat_name,
+            message: sendErr?.message || String(sendErr),
+            data: sendErr?.data,
+            output: sendErr?.output?.payload,
+            stack: sendErr?.stack?.split('\n').slice(0, 4).join(' | ')
+          });
           updateOutboxItem(nextItem.id, {
             status: 'failed',
             reason: `Falha ao enviar: ${sendErr?.message || 'Erro de conexão'}`

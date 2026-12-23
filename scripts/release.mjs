@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Script de publicação de nova versão do Guardião WhatsApp:
- * 1) Gera o instalador NSIS + latest.yml + .blockmap via electron-builder
- * 2) Envia os artefatos para o GitHub Releases na tag v<version> (usada pelo auto-update)
+ * Script de publicação em nuvem do Guardião WhatsApp:
+ * Faz push do branch atual e da tag v<version> para que o GitHub Actions
+ * (.github/workflows/release.yml) construa o instalador Windows x64 e publique
+ * o release (NSIS + .blockmap + latest.yml) automaticamente no GitHub Releases.
  */
-import { execFileSync, execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,49 +15,32 @@ const rootDir = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const version = pkg.version;
 const tag = `v${version}`;
-const distDir = path.join(rootDir, 'dist');
-const exeName = `Guardiao-WhatsApp-Setup-${version}.exe`;
-const blockmapName = `${exeName}.blockmap`;
 
-console.log(`\n🛡️  Gerando build ${tag}...`);
-execSync('npm run build', { cwd: rootDir, stdio: 'inherit' });
-
-const requiredFiles = ['latest.yml', exeName, blockmapName].map((name) => path.join(distDir, name));
-for (const filePath of requiredFiles) {
-  if (!fs.existsSync(filePath)) {
-    console.error(`❌ Arquivo esperado não encontrado: ${filePath}`);
-    process.exit(1);
-  }
+function runGit(args, inherit = true) {
+  return execFileSync('git', args, {
+    cwd: rootDir,
+    stdio: inherit ? 'inherit' : 'pipe',
+    encoding: 'utf8'
+  });
 }
 
-const releaseNotes = [
-  `Versão **${tag}** do Guardião WhatsApp.`,
-  '',
-  'Usuários a partir da v1.1.0 recebem esta atualização automaticamente pelo próprio aplicativo.',
-  '',
-  `Requer Windows 10/11 (64 bits).`
-].join('\n');
-
-const notesFile = path.join(distDir, 'release-notes.tmp.md');
-fs.writeFileSync(notesFile, releaseNotes, 'utf8');
-
-try {
-  console.log(`\n🚀 Publicando release ${tag} no GitHub...`);
-  execFileSync(
-    'gh',
-    [
-      'release',
-      'create',
-      tag,
-      ...requiredFiles,
-      '--title',
-      `Guardião WhatsApp ${tag}`,
-      '--notes-file',
-      notesFile
-    ],
-    { cwd: rootDir, stdio: 'inherit' }
-  );
-  console.log(`\n✅ Release ${tag} publicado com sucesso!`);
-} finally {
-  fs.rmSync(notesFile, { force: true });
+const status = runGit(['status', '--porcelain'], false).trim();
+if (status) {
+  console.error('❌ Existem alterações não commitadas no repositório. Faça commit antes de publicar:\n');
+  console.error(status);
+  process.exit(1);
 }
+
+console.log(`\n🚀 Enviando código e disparando release ${tag} no GitHub Actions...`);
+runGit(['push', 'origin', 'HEAD']);
+
+const existingTag = runGit(['tag', '-l', tag], false).trim();
+if (!existingTag) {
+  runGit(['tag', '-a', tag, '-m', `Release ${tag}`]);
+}
+
+runGit(['push', 'origin', tag]);
+
+console.log(`\n✅ Tag ${tag} enviada com sucesso!`);
+console.log('☁️  O GitHub Actions está compilando e publicando o instalador Windows x64:');
+console.log('   https://github.com/jonnysundae/whatsapp-guard-mcp/actions\n');

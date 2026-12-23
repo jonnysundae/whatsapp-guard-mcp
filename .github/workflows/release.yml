@@ -1,0 +1,77 @@
+name: Release Guardião WhatsApp (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies (includes postinstall Baileys patches)
+        run: npm ci
+
+      - name: Verify Baileys patches
+        run: node scripts/patch-baileys.mjs
+
+      - name: Build Windows x64 NSIS installer
+        run: npm run build
+
+      - name: Publish GitHub Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = $pkg.version
+          $expectedTag = "v$version"
+          if ($tag -ne $expectedTag) {
+            Write-Warning "Tag ($tag) difere de package.json ($expectedTag); usando arquivos de $version."
+          }
+
+          $exe = "dist/Guardiao-WhatsApp-Setup-$version.exe"
+          $blockmap = "dist/Guardiao-WhatsApp-Setup-$version.exe.blockmap"
+          $latestYml = "dist/latest.yml"
+
+          foreach ($f in @($latestYml, $exe, $blockmap)) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Arquivo esperado não encontrado: $f"
+              exit 1
+            }
+          }
+
+          $notes = @(
+            "Versão **$tag** do Guardião WhatsApp.",
+            "",
+            "Usuários a partir da v1.1.0 recebem esta atualização automaticamente pelo próprio aplicativo.",
+            "",
+            "Requer Windows 10/11 (64 bits)."
+          ) -join "`n"
+          Set-Content -Path "dist/release-notes.md" -Value $notes -Encoding UTF8
+
+          $exists = $false
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $tag $latestYml $exe $blockmap --clobber
+          } else {
+            gh release create $tag $latestYml $exe $blockmap `
+              --title "Guardião WhatsApp $tag" `
+              --notes-file "dist/release-notes.md" `
+              --generate-notes
+          }
