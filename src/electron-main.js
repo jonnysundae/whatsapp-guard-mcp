@@ -435,25 +435,41 @@ function createWindow() {
     mainWindow?.webContents.send('updater:state', updaterState);
   });
 
-  // Ao minimizar, destrói a BrowserWindow para liberar a RAM do Chromium enquanto o motor Node continua na bandeja
+  // Ao minimizar, esconde imediatamente e destrói a BrowserWindow fora do callback nativo WndProc
+  // (destruir de forma síncrona dentro de 'minimize'/'close' causa crash 0xc000041d no Windows/Electron 35)
+  const destroyWindowDeferred = (win) => {
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.hide();
+    } catch {
+      // ignora
+    }
+    setTimeout(() => {
+      try {
+        if (win && !win.isDestroyed()) {
+          win.destroy();
+        }
+      } catch {
+        // ignora
+      }
+    }, 80);
+  };
+
   mainWindow.on('minimize', (event) => {
     event.preventDefault();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.destroy();
-    }
+    destroyWindowDeferred(mainWindow);
   });
 
   // No botão [X]: se closeToTray estiver ativo (padrão), destrói a janela e mantém na bandeja; senão encerra tudo
   mainWindow.on('close', (event) => {
     if (!isQuitting && cachedSettings.closeToTray !== false) {
       event.preventDefault();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.destroy();
-      }
+      destroyWindowDeferred(mainWindow);
       return;
     }
     if (!isQuitting) {
-      quitApplication();
+      event.preventDefault();
+      setTimeout(() => quitApplication(), 20);
     }
   });
 
