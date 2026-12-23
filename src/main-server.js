@@ -525,6 +525,13 @@ export function startGuardServer() {
         return sendJson(res, 200, { ...result, chats: getDirectoryChats() });
       }
 
+      if (pathname === '/api/whatsapp/test-session' && req.method === 'POST') {
+        const { jid } = await readBody(req);
+        if (!jid) return sendJson(res, 400, { ok: false, error: 'Informe o jid para testar.' });
+        const result = await whatsappService.testSessionResolution(jid);
+        return sendJson(res, 200, result);
+      }
+
       if (pathname === '/api/ai-clients/install' && req.method === 'POST') {
         const { clientId, all } = await readBody(req);
         if (all) {

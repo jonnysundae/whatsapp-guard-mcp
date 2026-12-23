@@ -136,6 +136,7 @@ class WhatsAppGuardService {
     this.credsSaveChain = Promise.resolve();
     this.appPatchChain = Promise.resolve();
     this.lidMap = new Map(); // lidJid -> { jid, name }
+    this.pnToLidMap = new Map(); // pnJid -> lidJid
     this.labelNamesById = new Map(); // labelId -> labelName
     try {
       for (const lbl of getWhatsAppLabelsCatalog()) {
@@ -802,7 +803,132 @@ class WhatsAppGuardService {
     const prev = this.lidMap.get(normLid);
     const bestName = (contactName || prev?.name || '').trim();
     this.lidMap.set(normLid, { jid: normPn, name: bestName });
+    this.pnToLidMap.set(normPn, normLid);
     mergeLidIntoPhoneChat(normLid, normPn, bestName);
+  }
+
+  async resolveSendTargetJid(rawJid) {
+    if (!rawJid) return rawJid;
+    const str = String(rawJid).trim();
+    if (!str || str.endsWith('@g.us') || str.endsWith('@lid') || str === 'status@broadcast') {
+      return str;
+    }
+
+    const normPn = normalizeChatJid(str);
+    if (!normPn || normPn.endsWith('@lid') || normPn.endsWith('@g.us')) {
+      return normPn || str;
+    }
+
+    const meId = this.authState?.creds?.me?.id || this.sock?.user?.id || '';
+    const meLid = this.authState?.creds?.me?.lid || this.sock?.user?.lid || '';
+    const mePnUser = meId ? String(meId).split('@')[0]?.split(':')[0] : '';
+    const targetUser = normPn.split('@')[0]?.split(':')[0];
+    if (mePnUser && targetUser === mePnUser && meLid) {
+      return jidNormalizedUser(meLid);
+    }
+
+    const cachedLid = this.pnToLidMap.get(normPn);
+    if (cachedLid && cachedLid.endsWith('@lid')) {
+      return cachedLid;
+    }
+
+    for (const [lidKey, val] of this.lidMap.entries()) {
+      if (val?.jid === normPn && lidKey.endsWith('@lid')) {
+        this.pnToLidMap.set(normPn, lidKey);
+        return lidKey;
+      }
+    }
+
+    if (this.sock && typeof this.sock.onWhatsApp === 'function') {
+      try {
+        const res = await Promise.race([
+          this.sock.onWhatsApp(normPn),
+          sleep(8000).then(() => null)
+        ]);
+        const entry = Array.isArray(res) ? res[0] : null;
+        const resolvedLid = entry?.lid ? normalizeChatJid(entry.lid) : '';
+        if (resolvedLid && resolvedLid.endsWith('@lid')) {
+          this._linkLidAndPhone(resolvedLid, normPn);
+          logInfo('whatsapp', 'Destinatário PN resolvido para @lid via USync', {
+            pnJid: normPn,
+            lidJid: resolvedLid
+          });
+          return resolvedLid;
+        }
+      } catch (err) {
+        logWarn('whatsapp', 'Falha ao resolver @lid via onWhatsApp; seguindo com PN', {
+          pnJid: normPn,
+          err: err?.message || String(err)
+        });
+      }
+    }
+
+    return normPn;
+  }
+
+  async testSessionResolution(rawJid) {
+    if (!this.sock || this.connectionStatus !== 'connected') {
+      return { ok: false, error: 'WhatsApp não está conectado.' };
+    }
+    const inputJid = normalizeChatJid(rawJid);
+    const resolvedJid = await this.resolveSendTargetJid(inputJid);
+    const isLid = resolvedJid.endsWith('@lid');
+    const resolvedUser = resolvedJid.split('@')[0]?.split(':')[0];
+
+    let devices = [];
+    try {
+      devices = await this.sock.getUSyncDevices([resolvedJid], false, true);
+    } catch (err) {
+      return {
+        ok: false,
+        inputJid,
+        resolvedJid,
+        step: 'getUSyncDevices',
+        error: err?.message || String(err)
+      };
+    }
+
+    const targetJids = [resolvedJid];
+    for (const d of devices || []) {
+      if (!d?.user) continue;
+      const devJid = d.device
+        ? `${d.user}:${d.device}@${isLid ? 'lid' : 's.whatsapp.net'}`
+        : `${d.user}@${isLid ? 'lid' : 's.whatsapp.net'}`;
+      if (!targetJids.includes(devJid)) {
+        targetJids.push(devJid);
+      }
+    }
+
+    try {
+      await this.sock.assertSessions(targetJids, false);
+    } catch (err) {
+      return {
+        ok: false,
+        inputJid,
+        resolvedJid,
+        targetJids,
+        step: 'assertSessions',
+        error: err?.message || String(err),
+        data: err?.data
+      };
+    }
+
+    const sessionKeys = targetJids.map((j) => {
+      const [uPart] = j.split('@');
+      const [u, dev] = uPart.split(':');
+      return `${u}.${dev || 0}`;
+    });
+    const sessions = await this.authState.keys.get('session', sessionKeys);
+    const validSessionKeys = Object.keys(sessions || {}).filter((k) => Boolean(sessions[k]));
+
+    return {
+      ok: validSessionKeys.length > 0,
+      inputJid,
+      resolvedJid,
+      resolvedUser,
+      targetJids,
+      validSessionKeys
+    };
   }
 
   _registerContactMetadata(c) {
@@ -2773,19 +2899,25 @@ class WhatsAppGuardService {
 
       if (this.connectionStatus === 'connected' && this.sock) {
         try {
+          const sendJid = await this.resolveSendTargetJid(nextItem.jid);
+          logInfo('whatsapp', 'Enviando mensagem da fila', {
+            queueId: nextItem.id,
+            jid: nextItem.jid,
+            sendJid
+          });
           try {
-            await this.sock.sendPresenceUpdate('available', nextItem.jid);
+            await this.sock.sendPresenceUpdate('available', sendJid);
             await sleep(1500);
             if (settings.simulateTyping) {
-              await this.sock.sendPresenceUpdate('composing', nextItem.jid);
+              await this.sock.sendPresenceUpdate('composing', sendJid);
               await sleep(typingDurationMs);
-              await this.sock.sendPresenceUpdate('paused', nextItem.jid);
+              await this.sock.sendPresenceUpdate('paused', sendJid);
             }
           } catch {
             // Presença "digitando" nunca deve impedir o envio caso o contato use @lid sem me.lid
             if (settings.simulateTyping) await sleep(Math.min(typingDurationMs, 2500));
           }
-          const sentMsg = await this.sock.sendMessage(nextItem.jid, { text: nextItem.content });
+          const sentMsg = await this.sock.sendMessage(sendJid, { text: nextItem.content });
           if (sentMsg?.key?.id && sentMsg?.message) {
             this._rememberSentMessage(sentMsg.key.id, sentMsg.message);
           }
