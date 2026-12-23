@@ -805,6 +805,7 @@ function renderWebTunnelSection() {
   const statusLine = document.getElementById('webTunnelStatusLine');
   const urlBox = document.getElementById('webTunnelUrlBox');
   const urlInput = document.getElementById('webTunnelUrlInput');
+  const headerValInput = document.getElementById('webTunnelHeaderValue');
 
   if (!chk || !body) return;
 
@@ -823,17 +824,25 @@ function renderWebTunnelSection() {
     urlBox.classList.add('hidden');
   } else if (t.status === 'starting') {
     statusLine.className = 'tunnel-status-line pending';
-    statusLine.textContent = 'Abrindo túnel criptografado HTTPS...';
+    statusLine.textContent = 'Abrindo e validando túnel criptografado HTTPS...';
     urlBox.classList.add('hidden');
-  } else if (t.status === 'running' && t.publicMcpUrl) {
+  } else if (t.status === 'running' && (t.publicMcpCleanUrl || t.publicMcpUrl)) {
     statusLine.className = 'tunnel-status-line online';
-    statusLine.textContent =
-      t.mode === 'custom'
-        ? '● Link fixo HTTPS ativo e protegido por token secreto'
-        : '● Link seguro HTTPS ativo — copie e cole no SuperGrok / Grok Bot / Gemini Web';
+    if (t.mode === 'custom') {
+      statusLine.textContent = '● Link fixo HTTPS ativo e protegido por token secreto';
+    } else if (t.provider === 'localhost.run') {
+      statusLine.textContent =
+        '● Link seguro HTTPS ativo e verificado (localhost.run — fallback automático)';
+    } else {
+      statusLine.textContent =
+        '● Link seguro HTTPS ativo e verificado (Cloudflare)';
+    }
     urlBox.classList.remove('hidden');
-    if (document.activeElement !== urlInput) {
-      urlInput.value = t.publicMcpUrl;
+    if (urlInput && document.activeElement !== urlInput) {
+      urlInput.value = t.publicMcpCleanUrl || t.publicMcpUrl;
+    }
+    if (headerValInput && document.activeElement !== headerValInput) {
+      headerValInput.value = t.authHeaderValue || (t.token ? `Bearer ${t.token}` : '');
     }
   } else if (t.status === 'error') {
     statusLine.className = 'tunnel-status-line error';
@@ -914,23 +923,36 @@ async function toggleWebTunnel(enabled) {
   await refreshState();
 }
 
-async function copyTunnelUrl() {
-  const input = document.getElementById('webTunnelUrlInput');
-  const btn = document.getElementById('btnCopyTunnelUrl');
-  if (!input || !input.value) return;
+async function copyTextWithButtonFeedback(text, btnId, fallbackInput = null) {
+  if (!text) return;
+  const btn = btnId ? document.getElementById(btnId) : null;
   try {
-    await navigator.clipboard.writeText(input.value);
-    if (btn) {
-      const prev = btn.textContent;
-      btn.textContent = 'Copiado!';
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1800);
-    }
+    await navigator.clipboard.writeText(text);
   } catch {
-    input.select();
-    document.execCommand('copy');
+    if (fallbackInput) {
+      fallbackInput.select();
+      document.execCommand('copy');
+    }
   }
+  if (btn) {
+    const prev = btn.textContent;
+    btn.textContent = 'Copiado!';
+    setTimeout(() => {
+      btn.textContent = prev;
+    }, 1800);
+  }
+}
+
+async function copyTunnelField(inputId, btnId) {
+  const input = document.getElementById(inputId);
+  if (!input || !input.value) return;
+  await copyTextWithButtonFeedback(input.value, btnId, input);
+}
+
+async function copyTunnelFullUrl() {
+  const fullUrl = appState.tunnel?.publicMcpUrl || '';
+  if (!fullUrl) return;
+  await copyTextWithButtonFeedback(fullUrl, 'btnCopyTunnelFullUrl');
 }
 
 async function rotateWebToken() {

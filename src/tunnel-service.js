@@ -13,6 +13,19 @@ const CLOUDFLARED_EXE = path.join(
 const CLOUDFLARED_WIN_URL =
   'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function killProcSafe(proc) {
+  if (!proc) return;
+  try {
+    proc.kill();
+  } catch {
+    // ignora
+  }
+}
+
 class TunnelService {
   constructor() {
     this.proc = null;
@@ -20,6 +33,7 @@ class TunnelService {
     this.publicBaseUrl = '';
     this.lastError = '';
     this.mode = 'quick'; // 'quick' | 'custom'
+    this.provider = ''; // 'custom' | 'cloudflare' | 'localhost.run'
 
     process.on('exit', () => {
       this._killProcess();
@@ -43,6 +57,22 @@ class TunnelService {
       // não instalado globalmente
     }
     return null;
+  }
+
+  _findSshBinary() {
+    try {
+      const cmd = process.platform === 'win32' ? 'where ssh' : 'which ssh';
+      const found = execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)[0];
+      if (found && fs.existsSync(found)) {
+        return found;
+      }
+    } catch {
+      // não encontrado
+    }
+    return process.platform === 'win32' ? 'ssh.exe' : 'ssh';
   }
 
   async _ensureCloudflaredBinary() {
@@ -77,20 +107,215 @@ class TunnelService {
     return CLOUDFLARED_EXE;
   }
 
+  async _verifyPublicEndpoint(baseUrl, token, attempts = 4, delayMs = 2000) {
+    const targetUrl = `${baseUrl.replace(/\/+$/, '')}/mcp`;
+    for (let i = 1; i <= attempts; i++) {
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json'
+          },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.ok) {
+            return true;
+          }
+        }
+      } catch {
+        // DNS ainda propagando ou falha de rota
+      }
+      if (i < attempts) {
+        await sleep(delayMs);
+      }
+    }
+    return false;
+  }
+
+  async _startCloudflareQuick(localPort, token) {
+    const binPath = await this._ensureCloudflaredBinary();
+    this.status = 'starting';
+    logInfo('tunnel', 'Iniciando Quick Tunnel HTTPS Cloudflare (HTTP/2)...');
+
+    const { proc, url } = await new Promise((resolve, reject) => {
+      let settled = false;
+      let capturedUrl = '';
+      let registered = false;
+      let urlOnlyFallbackTimer = null;
+
+      const finishOk = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (urlOnlyFallbackTimer) clearTimeout(urlOnlyFallbackTimer);
+        resolve({ proc, url: capturedUrl });
+      };
+
+      const finishErr = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (urlOnlyFallbackTimer) clearTimeout(urlOnlyFallbackTimer);
+        killProcSafe(proc);
+        reject(err);
+      };
+
+      const timeout = setTimeout(() => {
+        finishErr(new Error('Tempo esgotado aguardando URL HTTPS da Cloudflare.'));
+      }, 18000);
+
+      const proc = spawn(
+        binPath,
+        ['tunnel', '--url', `http://127.0.0.1:${localPort}`, '--protocol', 'http2', '--no-autoupdate'],
+        {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        }
+      );
+
+      const onChunk = (chunk) => {
+        const text = chunk.toString('utf8');
+        if (!capturedUrl) {
+          const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+          if (match) {
+            capturedUrl = match[0];
+            urlOnlyFallbackTimer = setTimeout(() => {
+              if (!settled && capturedUrl) finishOk();
+            }, 6000);
+          }
+        }
+        if (text.includes('Registered tunnel connection')) {
+          registered = true;
+        }
+        if (capturedUrl && registered) {
+          finishOk();
+        }
+      };
+
+      proc.stdout?.on('data', onChunk);
+      proc.stderr?.on('data', onChunk);
+      proc.on('error', (err) => finishErr(err));
+      proc.on('exit', (code) => {
+        if (!settled) {
+          finishErr(new Error(`Processo cloudflared encerrou prematuramente (código ${code}).`));
+        }
+      });
+    });
+
+    logInfo('tunnel', 'Validando DNS e rota pública do Quick Tunnel Cloudflare...', { url });
+    const reachable = await this._verifyPublicEndpoint(url, token, 4, 2000);
+    if (!reachable) {
+      killProcSafe(proc);
+      throw new Error(
+        `O domínio temporário da Cloudflare (${url}) não respondeu no DNS público.`
+      );
+    }
+
+    return { proc, url, provider: 'cloudflare' };
+  }
+
+  async _startLocalhostRun(localPort, token) {
+    const sshBin = this._findSshBinary();
+    const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    this.status = 'starting';
+    logInfo('tunnel', 'Iniciando túnel HTTPS gratuito via localhost.run (SSH)...');
+
+    const { proc, url } = await new Promise((resolve, reject) => {
+      let settled = false;
+
+      const finishOk = (foundUrl) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve({ proc, url: foundUrl });
+      };
+
+      const finishErr = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        killProcSafe(proc);
+        reject(err);
+      };
+
+      const timeout = setTimeout(() => {
+        finishErr(new Error('Tempo esgotado aguardando URL HTTPS do localhost.run.'));
+      }, 18000);
+
+      const proc = spawn(
+        sshBin,
+        [
+          '-o',
+          'StrictHostKeyChecking=no',
+          '-o',
+          `UserKnownHostsFile=${nullDev}`,
+          '-o',
+          'BatchMode=yes',
+          '-o',
+          'ServerAliveInterval=30',
+          '-o',
+          'ServerAliveCountMax=3',
+          '-o',
+          'ConnectTimeout=10',
+          '-R',
+          `80:127.0.0.1:${localPort}`,
+          'nokey@localhost.run'
+        ],
+        {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        }
+      );
+
+      const onChunk = (chunk) => {
+        const text = chunk.toString('utf8');
+        const match = text.match(/https:\/\/[a-z0-9.-]+\.lhr\.life/i);
+        if (match) {
+          finishOk(match[0]);
+        }
+      };
+
+      proc.stdout?.on('data', onChunk);
+      proc.stderr?.on('data', onChunk);
+      proc.on('error', (err) => finishErr(err));
+      proc.on('exit', (code) => {
+        if (!settled) {
+          finishErr(new Error(`Túnel localhost.run encerrou prematuramente (código ${code}).`));
+        }
+      });
+    });
+
+    logInfo('tunnel', 'Validando rota pública do túnel localhost.run...', { url });
+    const reachable = await this._verifyPublicEndpoint(url, token, 4, 1500);
+    if (!reachable) {
+      killProcSafe(proc);
+      throw new Error(`O túnel localhost.run (${url}) não respondeu na verificação HTTPS.`);
+    }
+
+    return { proc, url, provider: 'localhost.run' };
+  }
+
   getStatus(localPort = 3847) {
     const settings = getSettings();
     const token = settings.mcpHttpToken;
+    const baseClean = this.publicBaseUrl ? this.publicBaseUrl.replace(/\/+$/, '') : '';
     const localMcpUrl = `http://127.0.0.1:${localPort}/mcp?token=${token}`;
-    const publicMcpUrl = this.publicBaseUrl
-      ? `${this.publicBaseUrl.replace(/\/+$/, '')}/mcp?token=${token}`
-      : '';
+    const publicMcpCleanUrl = baseClean ? `${baseClean}/mcp` : '';
+    const publicMcpUrl = baseClean ? `${baseClean}/mcp?token=${token}` : '';
 
     return {
       status: this.status,
       enabled: Boolean(settings.webTunnelEnabled),
       mode: this.mode,
+      provider: this.provider,
       publicBaseUrl: this.publicBaseUrl,
+      publicMcpCleanUrl,
       publicMcpUrl,
+      authHeaderKey: 'Authorization',
+      authHeaderValue: `Bearer ${token}`,
       localMcpUrl,
       token,
       customTunnelUrl: settings.customTunnelUrl || '',
@@ -107,15 +332,16 @@ class TunnelService {
     this._killProcess();
     this.lastError = '';
     const settings = getSettings();
+    const token = settings.mcpHttpToken;
     const customToken = String(settings.customTunnelToken || '').trim();
     const customUrl = String(settings.customTunnelUrl || '').trim().replace(/\/+$/, '');
 
     try {
-      const binPath = await this._ensureCloudflaredBinary();
-      this.status = 'starting';
-
       if (customToken && customUrl) {
+        const binPath = await this._ensureCloudflaredBinary();
+        this.status = 'starting';
         this.mode = 'custom';
+        this.provider = 'custom';
         logInfo('tunnel', 'Iniciando túnel fixo Cloudflare...');
         this.proc = spawn(binPath, ['tunnel', '--no-autoupdate', 'run', '--token', customToken], {
           windowsHide: true,
@@ -129,62 +355,35 @@ class TunnelService {
       }
 
       this.mode = 'quick';
-      logInfo('tunnel', 'Iniciando Quick Tunnel HTTPS Cloudflare...');
+      let result = null;
+      let cfErr = null;
 
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            reject(new Error('Tempo esgotado aguardando URL HTTPS da Cloudflare.'));
-          }
-        }, 25000);
-
-        const proc = spawn(
-          binPath,
-          ['tunnel', '--url', `http://127.0.0.1:${localPort}`, '--no-autoupdate'],
-          {
-            windowsHide: true,
-            stdio: ['ignore', 'pipe', 'pipe']
-          }
-        );
-        this.proc = proc;
-
-        const onChunk = (chunk) => {
-          const text = chunk.toString('utf8');
-          const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-          if (match && !settled) {
-            settled = true;
-            clearTimeout(timeout);
-            this.publicBaseUrl = match[0];
-            this.status = 'running';
-            logInfo('tunnel', 'Quick Tunnel HTTPS ativo', { url: this.publicBaseUrl });
-            resolve();
-          }
-        };
-
-        proc.stdout?.on('data', onChunk);
-        proc.stderr?.on('data', onChunk);
-
-        proc.on('error', (err) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timeout);
-            reject(err);
-          }
+      try {
+        result = await this._startCloudflareQuick(localPort, token);
+      } catch (err) {
+        cfErr = err;
+        logInfo('tunnel', 'Cloudflare Quick Tunnel indisponível; tentando fallback localhost.run', {
+          reason: err?.message || String(err)
         });
+      }
 
-        proc.on('exit', (code) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timeout);
-            reject(new Error(`Processo cloudflared encerrou prematuramente (código ${code}).`));
-          } else if (this.proc === proc) {
-            this.proc = null;
-            this.status = 'stopped';
-            this.publicBaseUrl = '';
-          }
-        });
+      if (!result) {
+        try {
+          result = await this._startLocalhostRun(localPort, token);
+        } catch (lhrErr) {
+          throw new Error(
+            `Cloudflare (${cfErr?.message || 'falhou'}) e fallback localhost.run (${lhrErr?.message || 'falhou'}).`
+          );
+        }
+      }
+
+      this.proc = result.proc;
+      this.publicBaseUrl = result.url;
+      this.provider = result.provider;
+      this.status = 'running';
+      logInfo('tunnel', 'Túnel HTTPS público verificado e ativo', {
+        provider: this.provider,
+        url: this.publicBaseUrl
       });
 
       this._attachExitHandlers();
@@ -193,6 +392,7 @@ class TunnelService {
     } catch (err) {
       this._killProcess();
       this.status = 'error';
+      this.provider = '';
       this.lastError = err?.message || 'Erro ao iniciar túnel HTTPS.';
       logError('tunnel', 'Falha ao iniciar túnel HTTPS', err);
       return this.getStatus(localPort);
@@ -207,6 +407,7 @@ class TunnelService {
         this.proc = null;
         this.status = 'stopped';
         this.publicBaseUrl = '';
+        this.provider = '';
       }
     });
   }
@@ -215,6 +416,7 @@ class TunnelService {
     this._killProcess();
     this.status = 'stopped';
     this.publicBaseUrl = '';
+    this.provider = '';
     this.lastError = '';
     if (persistSetting) {
       updateSettings({ webTunnelEnabled: false });
@@ -225,11 +427,7 @@ class TunnelService {
 
   _killProcess() {
     if (this.proc) {
-      try {
-        this.proc.kill();
-      } catch {
-        // ignora
-      }
+      killProcSafe(this.proc);
       this.proc = null;
     }
   }

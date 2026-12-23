@@ -1142,13 +1142,32 @@ body {
   color: #b91c1c;
 }
 
+.tunnel-fields-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tunnel-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tunnel-field-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 .tunnel-url-box {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.tunnel-url-box input {
+.tunnel-url-box input,
+.tunnel-header-row input {
   flex: 1;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 12px;
@@ -1158,6 +1177,23 @@ body {
   background: #fff;
   color: var(--text-main);
   outline: none;
+}
+
+.tunnel-header-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tunnel-header-row .tunnel-header-key {
+  flex: 0 0 130px;
+  background: #f3f4f6;
+  font-weight: 600;
+}
+
+.tunnel-header-row .tunnel-header-val {
+  flex: 1;
+  min-width: 0;
 }
 
 .tunnel-quick-actions {

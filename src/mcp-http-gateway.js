@@ -243,6 +243,11 @@ export async function handleStreamableMcpRequest(req, res, urlObj, expectedToken
   }
 
   if (!verifyMcpHttpAuth(req, urlObj, expectedToken)) {
+    logInfo('mcp-http', 'Requisição /mcp recusada (401 token ausente ou inválido)', {
+      method: req.method,
+      hasAuthHeader: Boolean(req.headers.authorization),
+      hasQueryToken: Boolean(urlObj.searchParams.get('token') || urlObj.searchParams.get('key'))
+    });
     res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(
       JSON.stringify({
